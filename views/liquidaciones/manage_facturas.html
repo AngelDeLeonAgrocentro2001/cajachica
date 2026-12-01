@@ -1448,6 +1448,7 @@
             <tr
               data-id="<?php echo htmlspecialchars($detalle['id']); ?>"
               data-grupo-id="<?php echo htmlspecialchars($detalle['grupo_id']); ?>"
+              data-centro-costo-id="<?php echo htmlspecialchars($detalle['id_centro_costo'] ?? ''); ?>"
             >
               <td data-label="Grupo ID">
                 <?php echo htmlspecialchars($detalle['grupo_id']); ?>
@@ -3065,6 +3066,51 @@
                       });
                     }
 
+                    // Cuentas contables (SAP HANA) por centro de costo. Al editar una factura se disparan
+                    // varias recargas casi a la vez (editFactura, updateFormFields, updateTipoGastoFields);
+                    // si HANA responde vacío/error a alguna, la lista quedaba sin cuentas. Se comparte una
+                    // sola petición por centro, se reutiliza el resultado y se reintenta si llega vacío.
+                    const cuentasCentroCache = {};
+                    function obtenerCuentasCentro(centroCostoId) {
+                      if (cuentasCentroCache[centroCostoId]) {
+                        return cuentasCentroCache[centroCostoId];
+                      }
+                      const url = `index.php?controller=liquidacion&action=manageFacturas&id=<?php echo htmlspecialchars($data['id']); ?>&subaction=getCuentasContables&id_centro_costo=${encodeURIComponent(centroCostoId)}`;
+                      const pedir = async () => {
+                        const response = await fetch(url, {
+                          method: 'GET',
+                          headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                        });
+                        const data = await response.json();
+                        if (!response.ok) {
+                          throw new Error((data && data.error) || 'Error al obtener las cuentas contables');
+                        }
+                        return Array.isArray(data) ? data : [];
+                      };
+                      const promesa = (async () => {
+                        let cuentas = [];
+                        for (let intento = 0; intento < 3; intento++) {
+                          try {
+                            cuentas = await pedir();
+                          } catch (e) {
+                            if (intento === 2) throw e;
+                            cuentas = [];
+                          }
+                          if (cuentas.length > 0) break;
+                          await new Promise(resolve => setTimeout(resolve, 500));
+                        }
+                        return cuentas;
+                      })();
+                      cuentasCentroCache[centroCostoId] = promesa;
+                      // No se guarda en caché un resultado vacío o con error para poder volver a intentarlo
+                      promesa.then(cuentas => {
+                        if (!cuentas || cuentas.length === 0) delete cuentasCentroCache[centroCostoId];
+                      }, () => {
+                        delete cuentasCentroCache[centroCostoId];
+                      });
+                      return promesa;
+                    }
+
                     async function updateCuentaContableOptions() {
                       console.log('updateCuentaContableOptions llamado');
                       const centroCostoSelects = document.querySelectorAll('.centro_costo_select');
@@ -3076,7 +3122,7 @@
                       const tipoGastoSelect = document.getElementById('t_gasto');
                       const propinaInput = document.getElementById('propina');
                       const cuentaContablePropinaField = document.getElementById('cuenta_contable_propina_field');
-                      const selectedCentroCosto = centroCostoSelects[0].value;
+                      const selectedCentroCosto = centroCostoSelects.length ? centroCostoSelects[0].value : '';
 
                       if (!selectedCentroCosto) {
                         cuentaContableSelect.disabled = true;
@@ -3090,13 +3136,7 @@
                       const currentCuentaValue = cuentaContableSelect.value;
 
                       try {
-                        const response = await fetch(`index.php?controller=liquidacion&action=manageFacturas&id=<?php echo htmlspecialchars($data['id']); ?>&subaction=getCuentasContables&id_centro_costo=${selectedCentroCosto}`, {
-                          method: 'GET',
-                          headers: {
-                            'X-Requested-With': 'XMLHttpRequest'
-                          }
-                        });
-                        const cuentas = await response.json();
+                        const cuentas = await obtenerCuentasCentro(selectedCentroCosto);
 
                         // BUSCAR CUENTAS PARA IDP E INGUAT
                         let idpCuentaValue = null;
@@ -3112,10 +3152,6 @@
                         if (inguatCuenta) {
                           inguatCuentaValue = inguatCuenta.id;
                           document.getElementById('id_cuenta_contable_inguat_value').value = inguatCuentaValue;
-                        }
-
-                        if (!response.ok) {
-                          throw new Error(cuentas.error || 'Error al obtener las cuentas contables');
                         }
 
                         cuentaContableSelect.innerHTML = '<option value="">Selecciona una cuenta contable</option>';
@@ -3352,12 +3388,27 @@
                       let cuentasContables = [];
                       let totalFactura = 0;
 
+                      // Centros de costo que ya no están en el select (p. ej. inactivos): se conserva el de la factura
+                      const centrosCostoExtra = {};
+
                       detallesGrupo.forEach((detalleRow, index) => {
                         const nombreCentroCosto = detalleRow.cells[9].textContent.trim();
-                        const centroCostoOption = Array.from(document.getElementById('id_centro_costo_0').options).find(
-                          (option) => option.text.trim() === nombreCentroCosto || option.text.trim().split(' / ')[0] === nombreCentroCosto
-                        );
-                        const idCentroCosto = centroCostoOption ? centroCostoOption.value : '';
+                        const idCentroCostoRow = detalleRow.getAttribute('data-centro-costo-id') || '';
+                        const opcionesCentro = Array.from(document.getElementById('id_centro_costo_0').options);
+                        // Primero por ID (fiable), luego por nombre como antes
+                        let centroCostoOption = idCentroCostoRow
+                          ? opcionesCentro.find((option) => option.value === idCentroCostoRow)
+                          : null;
+                        if (!centroCostoOption) {
+                          centroCostoOption = opcionesCentro.find(
+                            (option) => option.text.trim() === nombreCentroCosto || option.text.trim().split(' / ')[0] === nombreCentroCosto
+                          );
+                        }
+                        let idCentroCosto = centroCostoOption ? centroCostoOption.value : '';
+                        if (!idCentroCosto && idCentroCostoRow) {
+                          idCentroCosto = idCentroCostoRow;
+                          centrosCostoExtra[idCentroCostoRow] = nombreCentroCosto;
+                        }
                         const porcentaje = parseFloat(detalleRow.cells[10].textContent.trim().replace('%', '')) || 100;
                         const nombreCuentaContable = detalleRow.cells[13].textContent.trim();
 
@@ -3510,6 +3561,13 @@
 
                         const centroCostoSelect = document.getElementById(`id_centro_costo_${index}`);
                         centroCostoSelect.value = centroCostoId;
+                        if (!centroCostoSelect.value && centrosCostoExtra[centroCostoId] !== undefined) {
+                          const opcionExtra = document.createElement('option');
+                          opcionExtra.value = centroCostoId;
+                          opcionExtra.textContent = centrosCostoExtra[centroCostoId];
+                          centroCostoSelect.appendChild(opcionExtra);
+                          centroCostoSelect.value = centroCostoId;
+                        }
 
                         // Agregar event listener para actualizar cuentas contables cuando cambie el centro de costo
                         centroCostoSelect.addEventListener('change', function() {
